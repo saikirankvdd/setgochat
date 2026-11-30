@@ -56,6 +56,11 @@ export function Auth({ onLogin }: AuthProps) {
   
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  // Old password used only during forgot-password flow for vault key re-encryption
+  const [oldPassword, setOldPassword] = useState('');
+  // State for vault recovery after a successful password reset fails vault decrypt
+  const [vaultRecoveryMode, setVaultRecoveryMode] = useState(false);
+  const [vaultRecoveryData, setVaultRecoveryData] = useState<{ encryptedPrivateKey: string; publicKey: string; userId: string; newPassword: string } | null>(null);
   
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -129,8 +134,8 @@ export function Auth({ onLogin }: AuthProps) {
                           },
                           body: JSON.stringify({ encryptedPrivateKey: newEncrypted })
                        }).catch(e => console.error('[Audit] Silent private key vault upgrade update failed:', e));
-                    }
-                  }
+                     }
+                   }
                 } catch (decErr) {
                   console.warn('[Vault] Decryption with entered password failed. Checking local key fallback...');
                 }
@@ -162,7 +167,14 @@ export function Auth({ onLogin }: AuthProps) {
                 }
 
                 if (!decryptedKey) {
-                   setError('Vault decryption failed. Password was updated, but server vault requires previous password or local key synchronization.');
+                   // Show vault recovery UI instead of a hard block — user can enter old password to re-sync
+                   setVaultRecoveryData({
+                     encryptedPrivateKey: data.user.encryptedPrivateKey,
+                     publicKey: data.user.publicKey,
+                     userId: data.user.id.toString(),
+                     newPassword: password,
+                   });
+                   setVaultRecoveryMode(true);
                    setIsLoading(false);
                    return;
                 }
@@ -253,21 +265,63 @@ export function Auth({ onLogin }: AuthProps) {
       if (!otp || !newPassword) { setError('Please enter OTP and New Password'); setIsLoading(false); return; }
       setLoadingMsg('Verifying OTP and resetting password...');
       try {
+        // Try to re-encrypt the vault key with the new password if old password provided
+        let encryptedPrivateKey: string | undefined;
+        if (oldPassword) {
+          try {
+            setLoadingMsg('Re-syncing vault key with new password...');
+            const { decryptPrivateKeyWithPassword, encryptPrivateKeyWithPassword, verifyKeyPair } = await import('../utils/e2ee');
+            // First fetch the current user's encrypted key from the server
+            const meRes = await fetch('/api/me/encrypted-key', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ emailOrUsername: username }),
+              credentials: 'include'
+            });
+            if (meRes.ok) {
+              const meData = await meRes.json();
+              if (meData.encryptedPrivateKey && meData.publicKey) {
+                const decrypted = await decryptPrivateKeyWithPassword(meData.encryptedPrivateKey, oldPassword);
+                const isValid = await verifyKeyPair(meData.publicKey, decrypted.key);
+                if (isValid) {
+                  encryptedPrivateKey = await encryptPrivateKeyWithPassword(decrypted.key, newPassword);
+                  console.log('[Vault] Successfully re-encrypted private key with new password.');
+                } else {
+                  setError('Old password incorrect — vault key could not be verified. Leave the old password field blank to reset password without vault re-sync.');
+                  setIsLoading(false);
+                  return;
+                }
+              }
+            }
+          } catch (vaultErr) {
+            console.warn('[Vault] Failed to re-encrypt vault key with old password:', vaultErr);
+            setError('Old password is incorrect. Leave the field blank if you want to skip vault re-sync.');
+            setIsLoading(false);
+            return;
+          }
+        }
+
+        setLoadingMsg('Verifying OTP and resetting password...');
         const res = await fetch('/api/change-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ emailOrUsername: username, otp, newPassword }),
+          body: JSON.stringify({ emailOrUsername: username, otp, newPassword, encryptedPrivateKey }),
           credentials: 'include'
         });
         const data = await res.json();
         if (data.success) {
-          showModal({ title: 'Success', message: 'Password changed successfully! You can now login.', iconType: 'success' });
+          if (encryptedPrivateKey) {
+            showModal({ title: 'Success', message: 'Password changed & vault key re-synchronized successfully! You can now login.', iconType: 'success' });
+          } else {
+            showModal({ title: 'Password Reset', message: 'Password changed! Note: vault key was NOT re-synced (old password was not provided). If you see a vault error on login, use the recovery option.', iconType: 'info' });
+          }
           setIsForgotPassword(false);
           setIsLogin(true);
           setOtpSent(false);
           setPassword('');
           setOtp('');
           setNewPassword('');
+          setOldPassword('');
         } else {
           setError(data.error || 'Invalid OTP');
         }
@@ -342,6 +396,20 @@ export function Auth({ onLogin }: AuthProps) {
                       required
                     />
                   </div>
+                  {/* Old password field for vault key re-synchronization */}
+                  <div className="relative">
+                    <Key className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-[#00a884]" />
+                    <input
+                      type="password"
+                      placeholder="Old Password (for vault key sync — recommended)"
+                      className="w-full bg-[#2a3942] text-[#e9edef] pl-11 pr-4 py-3 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00a884] transition-all"
+                      value={oldPassword}
+                      onChange={(e) => setOldPassword(e.target.value)}
+                    />
+                  </div>
+                  <p className="text-xs text-[#8696a0] leading-relaxed px-1">
+                    💡 Entering your <strong className="text-[#00a884]">old password</strong> allows your secure vault (E2E encryption keys) to be re-synced with your new password automatically. If left blank, you may see a vault error on next login.
+                  </p>
                 </>
               )}
 
@@ -368,11 +436,121 @@ export function Auth({ onLogin }: AuthProps) {
                 onClick={() => {
                   setIsForgotPassword(false);
                   setOtpSent(false);
+                  setOldPassword('');
                   setError('');
                 }}
                 className="text-[#8696a0] hover:text-[#e9edef] transition-colors text-sm font-medium"
               >
                 Back to Login
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── Vault Recovery Mode ──────────────────────────────────────────────────────
+  // Shown after a successful server login but vault decryption failed
+  // (e.g. password was reset externally without re-syncing the vault key)
+  if (vaultRecoveryMode && vaultRecoveryData) {
+    return (
+      <div className="min-h-screen bg-[#111b21] flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-[#202c33] rounded-2xl shadow-2xl overflow-hidden">
+          <div className="p-8">
+            <div className="flex justify-center mb-6">
+              <div className="w-20 h-20 bg-amber-500 rounded-full flex items-center justify-center shadow-lg">
+                <Key className="w-10 h-10 text-white" />
+              </div>
+            </div>
+            <h2 className="text-2xl font-bold text-center text-[#e9edef] mb-2">Vault Key Recovery</h2>
+            <p className="text-[#8696a0] text-center text-sm mb-6 leading-relaxed">
+              Your account password was changed, but the secure vault key still uses the <strong className="text-amber-400">old password</strong>. Enter your old password below to re-sync your vault automatically.
+            </p>
+
+            {error && (
+              <div className="bg-red-500/10 border border-red-500 text-red-500 p-3 rounded-lg mb-4 text-sm">
+                {error}
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setError('');
+                setIsLoading(true);
+                setLoadingMsg('Re-syncing vault key...');
+                try {
+                  const { decryptPrivateKeyWithPassword, encryptPrivateKeyWithPassword, verifyKeyPair } = await import('../utils/e2ee');
+                  const decrypted = await decryptPrivateKeyWithPassword(vaultRecoveryData.encryptedPrivateKey, oldPassword);
+                  const isValid = await verifyKeyPair(vaultRecoveryData.publicKey, decrypted.key);
+                  if (!isValid) throw new Error('Key pair verification failed');
+
+                  // Re-encrypt with the new (current) password
+                  const newEncrypted = await encryptPrivateKeyWithPassword(decrypted.key, vaultRecoveryData.newPassword);
+
+                  // Sync to server
+                  await fetch('/api/me/key', {
+                    method: 'PATCH',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json', 'x-csrf-token': getCookie('csrf_token') || '' },
+                    body: JSON.stringify({ encryptedPrivateKey: newEncrypted })
+                  });
+
+                  // Save locally
+                  await savePrivateKeyLocal(vaultRecoveryData.userId, decrypted.key);
+                  try { sessionStorage.setItem('stego_priv_key_' + vaultRecoveryData.userId, decrypted.key); } catch (_) {}
+
+                  setVaultRecoveryMode(false);
+                  setOldPassword('');
+                  // Now re-trigger login with the recovered key (simulate successful login)
+                  // We need to call onLogin — but we don't have full user data here.
+                  // Best approach: redirect back to login with a success message
+                  showModal({ title: 'Vault Recovered!', message: 'Your vault key has been re-synchronized. Please log in again.', iconType: 'success' });
+                  setIsLogin(true);
+                  setVaultRecoveryData(null);
+                } catch (err) {
+                  console.error('[Vault Recovery]', err);
+                  setError('Old password is incorrect. Please try again.');
+                } finally {
+                  setIsLoading(false);
+                }
+              }}
+              className="space-y-4"
+            >
+              <div className="relative">
+                <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-[#8696a0]" />
+                <input
+                  type="password"
+                  placeholder="Enter your OLD password"
+                  className="w-full bg-[#2a3942] text-[#e9edef] pl-11 pr-4 py-3 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 transition-all"
+                  value={oldPassword}
+                  onChange={(e) => setOldPassword(e.target.value)}
+                  autoFocus
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLoading || !oldPassword}
+                className={`w-full font-bold py-3 rounded-lg transition-all shadow-lg flex items-center justify-center gap-2 ${
+                  isLoading || !oldPassword ? 'bg-amber-500/40 text-white/50 cursor-not-allowed' : 'bg-amber-500 hover:bg-amber-400 text-white'
+                }`}
+              >
+                {isLoading ? (
+                  <><div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /><span>{loadingMsg}</span></>
+                ) : (
+                  <><Key className="w-4 h-4" /><span>Recover &amp; Re-sync Vault</span></>
+                )}
+              </button>
+            </form>
+
+            <div className="mt-6 pt-4 border-t border-[#2a3942] flex justify-center">
+              <button
+                onClick={() => { setVaultRecoveryMode(false); setVaultRecoveryData(null); setOldPassword(''); setError(''); }}
+                className="text-sm text-[#8696a0] hover:text-[#e9edef] transition-colors"
+              >
+                Cancel — Back to Login
               </button>
             </div>
           </div>

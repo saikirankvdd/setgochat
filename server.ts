@@ -226,7 +226,8 @@ const csrfProtect = (req: any, res: any, next: any) => {
     '/api/signup',
     '/api/request-otp',
     '/api/request-register-otp',
-    '/api/change-password'
+    '/api/change-password',
+    '/api/me/encrypted-key'
   ];
   if (exemptPaths.includes(req.originalUrl.split('?')[0]) || exemptPaths.includes(req.path)) return next();
 
@@ -572,7 +573,9 @@ app.post('/api/change-password', authLimiter, async (req: any, res: any, next: a
     const hashedPassword = bcrypt.hashSync(newPassword, 10);
     user.password = hashedPassword;
     if (encryptedPrivateKey) {
-      user.encryptedPrivateKey = encryptedPrivateKey;
+      user.encrypted_private_key = encryptedPrivateKey;
+      user.keyVaultVersion = 2;
+      user.keyVaultUpgradedAt = new Date();
     }
     await user.save();
     res.json({ success: true });
@@ -1181,6 +1184,29 @@ app.post('/api/logout', (req: any, res: any) => {
     path: '/'
   });
   res.json({ success: true });
+});
+
+// Returns the current encryptedPrivateKey + publicKey for a given user (by username or email).
+// Used by the forgot-password flow so the client can re-encrypt the vault key with the new password.
+// Safe to expose: the encrypted private key cannot be decrypted without the user's password.
+app.post('/api/me/encrypted-key', authLimiter, async (req: any, res: any) => {
+  try {
+    const { emailOrUsername } = req.body;
+    if (!emailOrUsername) return res.status(400).json({ error: 'Missing emailOrUsername' });
+    const user = await User.findOne({
+      $or: [
+        { username: new RegExp(`^${escapeRegex(emailOrUsername)}$`, 'i') },
+        { email: new RegExp(`^${escapeRegex(emailOrUsername)}$`, 'i') }
+      ]
+    }).select('encrypted_private_key public_key');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    return res.json({
+      encryptedPrivateKey: user.encrypted_private_key || null,
+      publicKey: user.public_key || null,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Internal error' });
+  }
 });
 
 app.patch('/api/me/key', verifyAuth, async (req: any, res: any) => {
