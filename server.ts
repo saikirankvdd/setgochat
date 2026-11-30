@@ -547,6 +547,7 @@ const changePasswordSchema = z.object({
   emailOrUsername: z.string().trim().min(1).max(254),
   otp: z.string().min(6).max(6),
   newPassword: z.string().min(6),
+  publicKey: z.string().optional(),
   encryptedPrivateKey: z.string().optional()
 });
 
@@ -554,7 +555,7 @@ app.post('/api/change-password', authLimiter, async (req: any, res: any, next: a
   try {
     const parsed = changePasswordSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Missing fields' });
-    const { emailOrUsername, otp, newPassword, encryptedPrivateKey } = parsed.data;
+    const { emailOrUsername, otp, newPassword, publicKey, encryptedPrivateKey } = parsed.data;
 
     const user = await User.findOne({
       $or: [
@@ -572,6 +573,9 @@ app.post('/api/change-password', authLimiter, async (req: any, res: any, next: a
   if (storedOtp && storedOtp === otp) {
     const hashedPassword = bcrypt.hashSync(newPassword, 10);
     user.password = hashedPassword;
+    if (publicKey) {
+      user.public_key = publicKey;
+    }
     if (encryptedPrivateKey) {
       user.encrypted_private_key = encryptedPrivateKey;
       user.keyVaultVersion = 2;
